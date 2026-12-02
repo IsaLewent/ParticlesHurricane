@@ -88,20 +88,21 @@ vec4 simplexNoiseDerivatives (vec4 v) {
     // return vec4(dx, dy, dz, dw) * 49.0;
     return vec4(dx, dy, dz, 0.0) * 49.0;
 }
-vec3 curl( in vec3 p, in float noiseTime, in float persistence ) {
-    vec4 xNoisePotentialDerivatives = vec4(0.0);
-    vec4 yNoisePotentialDerivatives = vec4(0.0);
-    // vec4 zNoisePotentialDerivatives = vec4(0.0);
-    
-    
-    for (int i = 0; i < 2; ++i) {
-        float twoPowI = pow(2.0, float(i));
-        float scale = 0.5 * twoPowI * pow(persistence, float(i));
-        xNoisePotentialDerivatives += simplexNoiseDerivatives(vec4(p * twoPowI, noiseTime)) * scale;
-        yNoisePotentialDerivatives += simplexNoiseDerivatives(vec4((p + vec3(123.4, 129845.6, -1239.1)) * twoPowI, noiseTime)) * scale;
-        // zNoisePotentialDerivatives += snoise4(vec4((p + vec3(-9519.0, 9051.0, -123.0)) * twoPowI, noiseTime)) * scale;
+vec3 curl( in vec3 p, in float noiseTime, in int octaves ) {
+    // 1. Oktav (pow() çağrısı olmadan doğrudan ölçek = 0.5)
+    vec4 xNoisePotentialDerivatives = simplexNoiseDerivatives(vec4(p, noiseTime)) * 0.5;
+    vec4 yNoisePotentialDerivatives = simplexNoiseDerivatives(vec4(p + vec3(123.4, 129845.6, -1239.1), noiseTime)) * 0.5;
+
+    // 2. Oktav (yalnızca yüksek detay seçildiğinde çalışır - uniform dallanma olduğu için warp kaybı yaratmaz)
+    if (octaves > 1) {
+        vec3 p2 = p * 2.0;
+        xNoisePotentialDerivatives += simplexNoiseDerivatives(vec4(p2, noiseTime)) * 0.5;
+        yNoisePotentialDerivatives += simplexNoiseDerivatives(vec4((p + vec3(123.4, 129845.6, -1239.1)) * 2.0, noiseTime)) * 0.5;
     }
+
     return vec3(
-    yNoisePotentialDerivatives[1] - xNoisePotentialDerivatives[1], yNoisePotentialDerivatives[2] - xNoisePotentialDerivatives[2], yNoisePotentialDerivatives[0] - xNoisePotentialDerivatives[0]
+        yNoisePotentialDerivatives.y - xNoisePotentialDerivatives.y,
+        yNoisePotentialDerivatives.z - xNoisePotentialDerivatives.z,
+        yNoisePotentialDerivatives.x - xNoisePotentialDerivatives.x
     );
 }
