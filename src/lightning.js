@@ -549,6 +549,7 @@ export function createInFunnelLightning(scene, simParams) {
     }
 
     return {
+        mesh,
         config,
         boltColorObj,
         worldFlashA,

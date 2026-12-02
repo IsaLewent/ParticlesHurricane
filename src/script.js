@@ -14,28 +14,16 @@ function lerp(a, b, t) {
     return a + (b - a) * t;
 }
 
-//? 1. Çift Panelli Stats.js (Sol Üst Köşe: FPS + CPU Frame MS yan yana)
-const statsFps = new Stats();
-statsFps.showPanel(0); // 0: FPS
-statsFps.dom.style.position = "fixed";
-statsFps.dom.style.top = "12px";
-statsFps.dom.style.left = "12px";
-statsFps.dom.style.zIndex = "100";
-document.body.appendChild(statsFps.dom);
+//? Debug Modu Kontrolü (Yalnızca URL sonunda #debug varken aktif olur: örn. http://localhost:5173/#debug)
+let isDebugMode = false;
+let debugInitialized = false;
+let statsFps = null;
+let statsMs = null;
+let pane = null;
 
-const statsMs = new Stats();
-statsMs.showPanel(1); // 1: MS
-statsMs.dom.style.position = "fixed";
-statsMs.dom.style.top = "12px";
-statsMs.dom.style.left = "96px";
-statsMs.dom.style.zIndex = "100";
-document.body.appendChild(statsMs.dom);
-
-//? 2. Tweakpane Kontrol Paneli
-const pane = new Pane({
-    title: "Tornado GPGPU Ayarları",
-    expanded: false,
-});
+function checkDebugHash() {
+    return window.location.hash.toLowerCase() === "#debug";
+}
 
 //? Canvas & Scene
 const canvas = document.querySelector("canvas.webgl");
@@ -54,8 +42,6 @@ camera.position.copy(finalCameraPos);
 scene.add(camera);
 
 //? Optimize Edilmiş WebGLRenderer
-// Nokta parçacıklarda (AdditiveBlending) donanımsal MSAA kenar yumuşatmaya katkı sağlamaz,
-// kapatılması yüksek DPR'da ciddi bant genişliği kazandırır.
 const renderer = new THREE.WebGLRenderer({
     canvas: canvas,
     antialias: false,
@@ -85,7 +71,7 @@ renderer.setPixelRatio(getEffectivePixelRatio());
 renderer.setClearColor(0x000000, 1.0);
 renderer.info.autoReset = false;
 
-//? WebGL2 Donanımsal GPU Zamanlayıcı (EXT_disjoint_timer_query_webgl2)
+//? WebGL2 Donanımsal GPU Zamanlayıcı (Yalnızca #debug modunda çalışır)
 const gl = renderer.getContext();
 const timerExt = renderer.capabilities.isWebGL2
     ? gl.getExtension("EXT_disjoint_timer_query_webgl2")
@@ -112,7 +98,6 @@ function endGpuTimer() {
     gpuQueries.push(activeGpuQuery);
     activeGpuQuery = null;
 
-    // Pipeline'ı bloklamadan tamamlanmış sorguları oku
     while (gpuQueries.length > 0) {
         const q = gpuQueries[0];
         const available = gl.getQueryParameter(q, gl.QUERY_RESULT_AVAILABLE);
@@ -133,7 +118,7 @@ function endGpuTimer() {
     }
 }
 
-//? Zemin Referans Izgarası (Siyah arka planda net görünür eksen ve ızgara kontrastı)
+//? Zemin Referans Izgarası
 const groundGrid = new THREE.GridHelper(8, 24, 0x38bdf8, 0x64748b);
 groundGrid.visible = false;
 groundGrid.position.y = 0.0;
@@ -147,7 +132,7 @@ scene.add(groundGrid);
  * Merkezi Simülasyon Parametreleri (Kullanıcının güncellediği ayarlar)
  */
 const initShapeConstants = {
-    maxHeight: 9.5,
+    maxHeight: 10.05,
     minRadius: 0.4,
     maxRadius: 100.0,
     innerFactor: 1.15,
@@ -226,16 +211,16 @@ const material = new THREE.ShaderMaterial({
 });
 
 /**
- * Dinamik GPGPU & Geometri Kurulumu (Bellek sızıntısı olmadan kalite değişimini destekler)
+ * Dinamik GPGPU & Geometri Kurulumu
  */
 let gpuCompute = null;
 let positionVariable = null;
 let gpgpuUniforms = null;
 let geometry = null;
 let points = null;
+let warmupFramesRemaining = 2;
 
 function initGPGPU(size) {
-    // Önceki GPU kaynaklarını temizle (VRAM sızıntısını önler)
     if (gpuCompute) {
         gpuCompute.dispose();
     }
@@ -270,7 +255,7 @@ function initGPGPU(size) {
         data[i + 0] = Math.cos(theta) * radius * 0.01;
         data[i + 1] = y * 0.3;
         data[i + 2] = Math.sin(theta) * radius * 0.01;
-        data[i + 3] = Math.random() * 2.5 + 1.5; // Başlangıç yaşam süresi (w)
+        data[i + 3] = Math.random() * 2.5 + 1.5;
 
         aRandomHeight[idx] = rndTop;
     }
@@ -302,7 +287,6 @@ function initGPGPU(size) {
     gpgpuUniforms.uUpdraftSpeed = { value: simParams.uUpdraftSpeed };
     gpgpuUniforms.uDebrisFlare = { value: simParams.uDebrisFlare };
 
-    // CPU'da kare başına tek kez güncellenen omurga uç vektörleri
     gpgpuUniforms.uCurrGroundTip = { value: new THREE.Vector2(0, 0) };
     gpgpuUniforms.uPrevGroundTip = { value: new THREE.Vector2(0, 0) };
     gpgpuUniforms.uCurrCloudSway = { value: new THREE.Vector2(0, 0) };
@@ -320,10 +304,8 @@ function initGPGPU(size) {
         console.error(err);
     }
 
-    // Başlangıç kopyalamasından sonra CPU başlangıç tekstürüne artık ihtiyaç yok
     positionTexture.dispose();
 
-    // Parçacık Geometrisi (Yarım teksel merkezleme düzeltmesiyle: + 0.5 / size)
     geometry = new THREE.BufferGeometry();
     const positions = new Float32Array(particleCount * 3);
     const referenceUVs = new Float32Array(particleCount * 2);
@@ -347,12 +329,13 @@ function initGPGPU(size) {
         gpuCompute.getCurrentRenderTarget(positionVariable).texture;
 
     perfTelemetry.particlesText = `${particleCount.toLocaleString("tr-TR")} (${size}x${size})`;
+    warmupFramesRemaining = 2;
 }
 
 initGPGPU(perfConfig.gpgpuSize);
 
 /**
- * Omurga Zemin Ucu ve Üst Salınım Hesabı (Karede 1 kez CPU'da çalışır, GC üretmez)
+ * Omurga Zemin Ucu ve Üst Salınım Hesabı (Karede 1 kez CPU'da çalışır)
  */
 function computeSpineEndpoints(t, groundTarget, outGround, outCloud) {
     const wanderSpeed = simParams.uWanderSpeed;
@@ -465,218 +448,260 @@ function playIntroAnimation() {
     );
 }
 
-playIntroAnimation();
-
 /**
- * Tweakpane Klasörleri ve Kontrolleri
+ * Debug UI Kurulumu (#debug hash ile tembel/lazy yüklenir; normal ziyaretçide 0 DOM/CPU yükü yaratır)
  */
-const perfFolder = pane.addFolder({ title: "Performans & Kalite (Stats)", expanded: true });
-perfFolder.addBinding(perfTelemetry, "particlesText", { readonly: true, label: "Parçacık Sayısı" });
-perfFolder.addBinding(perfTelemetry, "gpuTimeText", { readonly: true, interval: 250, label: "GPU Süresi" });
-perfFolder.addBinding(perfTelemetry, "drawCallsText", { readonly: true, interval: 500, label: "Draw Calls" });
+function initDebugUI() {
+    if (debugInitialized) return;
+    debugInitialized = true;
 
-perfFolder
-    .addBinding(perfConfig, "gpgpuSize", {
-        label: "GPGPU Kalitesi",
-        options: {
-            "Düşük - 4K (64x64)": 64,
-            "Standart - 16K (128x128)": 128,
-            "Yüksek - 36K (192x192)": 192,
-            "Ultra - 65K (256x256)": 256,
-        },
-    })
-    .on("change", (ev) => {
-        initGPGPU(ev.value);
+    statsFps = new Stats();
+    statsFps.showPanel(0);
+    statsFps.dom.style.position = "fixed";
+    statsFps.dom.style.top = "12px";
+    statsFps.dom.style.left = "12px";
+    statsFps.dom.style.zIndex = "100";
+    document.body.appendChild(statsFps.dom);
+
+    statsMs = new Stats();
+    statsMs.showPanel(1);
+    statsMs.dom.style.position = "fixed";
+    statsMs.dom.style.top = "12px";
+    statsMs.dom.style.left = "96px";
+    statsMs.dom.style.zIndex = "100";
+    document.body.appendChild(statsMs.dom);
+
+    pane = new Pane({
+        title: "Tornado GPGPU Ayarları",
+        expanded: false,
     });
 
-perfFolder
-    .addBinding(perfConfig, "curlOctaves", {
-        label: "Türbülans Oktavı",
-        options: {
-            "1 Oktav (Optimize / Hızlı)": 1,
-            "2 Oktav (Yüksek Detay)": 2,
-        },
-    })
-    .on("change", (ev) => {
-        gpgpuUniforms.uCurlOctaves.value = ev.value;
+    const perfFolder = pane.addFolder({ title: "Performans & Kalite (Stats)", expanded: true });
+    perfFolder.addBinding(perfTelemetry, "particlesText", { readonly: true, label: "Parçacık Sayısı" });
+    perfFolder.addBinding(perfTelemetry, "gpuTimeText", { readonly: true, interval: 250, label: "GPU Süresi" });
+    perfFolder.addBinding(perfTelemetry, "drawCallsText", { readonly: true, interval: 500, label: "Draw Calls" });
+
+    perfFolder
+        .addBinding(perfConfig, "gpgpuSize", {
+            label: "GPGPU Kalitesi",
+            options: {
+                "Düşük - 4K (64x64)": 64,
+                "Standart - 16K (128x128)": 128,
+                "Yüksek - 36K (192x192)": 192,
+                "Ultra - 65K (256x256)": 256,
+            },
+        })
+        .on("change", (ev) => {
+            initGPGPU(ev.value);
+        });
+
+    perfFolder
+        .addBinding(perfConfig, "curlOctaves", {
+            label: "Türbülans Oktavı",
+            options: {
+                "1 Oktav (Optimize / Hızlı)": 1,
+                "2 Oktav (Yüksek Detay)": 2,
+            },
+        })
+        .on("change", (ev) => {
+            gpgpuUniforms.uCurlOctaves.value = ev.value;
+        });
+
+    perfFolder
+        .addBinding(perfConfig, "maxPixelRatio", {
+            label: "Maks. Pixel Ratio",
+            options: {
+                "1.0x (Maks FPS)": 1.0,
+                "1.5x (Dengeli)": 1.5,
+                "2.0x (Keskin)": 2.0,
+            },
+        })
+        .on("change", (ev) => {
+            const pr = Math.min(window.devicePixelRatio, ev.value);
+            material.uniforms.uPixelRatio.value = pr;
+            renderer.setPixelRatio(pr);
+        });
+
+    perfFolder
+        .addBinding(perfConfig, "maxPointSize", {
+            min: 16.0,
+            max: 128.0,
+            step: 4.0,
+            label: "Overdraw Sınırı (px)",
+        })
+        .on("change", (ev) => {
+            material.uniforms.uMaxPointSize.value = ev.value;
+        });
+
+    perfFolder.addBinding(perfConfig, "showStatsOverlay", { label: "Stats.js Panelleri" }).on("change", (ev) => {
+        const display = ev.value && isDebugMode ? "block" : "none";
+        statsFps.dom.style.display = display;
+        statsMs.dom.style.display = display;
     });
 
-perfFolder
-    .addBinding(perfConfig, "maxPixelRatio", {
-        label: "Maks. Pixel Ratio",
-        options: {
-            "1.0x (Maks FPS)": 1.0,
-            "1.5x (Dengeli)": 1.5,
-            "2.0x (Keskin)": 2.0,
-        },
-    })
-    .on("change", (ev) => {
-        const pr = Math.min(window.devicePixelRatio, ev.value);
-        material.uniforms.uPixelRatio.value = pr;
-        renderer.setPixelRatio(pr);
+    const introFolder = pane.addFolder({ title: "0. Giriş & Kamera Curve Animasyonu (GSAP)", expanded: false });
+    introFolder.addBinding(introState, "duration", { min: 1.5, max: 10.0, step: 0.1, label: "Giriş Süresi (sn)" });
+    introFolder.addBinding(material.uniforms.uIntroProgress, "value", { min: 0.0, max: 1.0, step: 0.01, label: "Oluşum (Alttan Üste)" });
+    introFolder.addBinding(introState, "showCurvePath", { label: "Kamera Eğrisini Göster" }).on("change", (ev) => {
+        cameraCurveLine.visible = ev.value;
+    });
+    introFolder.addButton({ title: "Giriş Animasyonunu Tekrar Oynat" }).on("click", () => {
+        playIntroAnimation();
     });
 
-perfFolder
-    .addBinding(perfConfig, "maxPointSize", {
-        min: 16.0,
-        max: 128.0,
-        step: 4.0,
-        label: "Overdraw Sınırı (px)",
-    })
-    .on("change", (ev) => {
-        material.uniforms.uMaxPointSize.value = ev.value;
+    const hollowFolder = pane.addFolder({ title: "1. İç Boşluk (Göz) & Tepe Dağılımı", expanded: false });
+    hollowFolder.addBinding(simParams, "uInnerHollow", { min: 0.0, max: 1.5, step: 0.01, label: "İç Boşluk Çapı" }).on("change", (ev) => {
+        gpgpuUniforms.uInnerHollow.value = ev.value;
+    });
+    hollowFolder.addBinding(simParams, "uShellThickness", { min: 0.05, max: 1.2, step: 0.01, label: "Duvar Kalınlığı" }).on("change", (ev) => {
+        gpgpuUniforms.uShellThickness.value = ev.value;
+    });
+    hollowFolder.addBinding(simParams, "uTopHeightJitter", { min: 0.0, max: 2.0, step: 0.01, label: "Tepe Rastgeleliği" }).on("change", (ev) => {
+        gpgpuUniforms.uTopHeightJitter.value = ev.value;
+        material.uniforms.uTopHeightJitter.value = ev.value;
     });
 
-perfFolder.addBinding(perfConfig, "showStatsOverlay", { label: "Stats.js Panelleri" }).on("change", (ev) => {
-    const display = ev.value ? "block" : "none";
-    statsFps.dom.style.display = display;
-    statsMs.dom.style.display = display;
-});
-
-const introFolder = pane.addFolder({ title: "0. Giriş & Kamera Curve Animasyonu (GSAP)", expanded: false });
-introFolder.addBinding(introState, "duration", { min: 1.5, max: 10.0, step: 0.1, label: "Giriş Süresi (sn)" });
-introFolder.addBinding(material.uniforms.uIntroProgress, "value", { min: 0.0, max: 1.0, step: 0.01, label: "Oluşum (Alttan Üste)" });
-introFolder.addBinding(introState, "showCurvePath", { label: "Kamera Eğrisini Göster" }).on("change", (ev) => {
-    cameraCurveLine.visible = ev.value;
-});
-introFolder.addButton({ title: "Giriş Animasyonunu Tekrar Oynat" }).on("click", () => {
-    playIntroAnimation();
-});
-
-const hollowFolder = pane.addFolder({ title: "1. İç Boşluk (Göz) & Tepe Dağılımı", expanded: false });
-hollowFolder.addBinding(simParams, "uInnerHollow", { min: 0.0, max: 1.5, step: 0.01, label: "İç Boşluk Çapı" }).on("change", (ev) => {
-    gpgpuUniforms.uInnerHollow.value = ev.value;
-});
-hollowFolder.addBinding(simParams, "uShellThickness", { min: 0.05, max: 1.2, step: 0.01, label: "Duvar Kalınlığı" }).on("change", (ev) => {
-    gpgpuUniforms.uShellThickness.value = ev.value;
-});
-hollowFolder.addBinding(simParams, "uTopHeightJitter", { min: 0.0, max: 2.0, step: 0.01, label: "Tepe Rastgeleliği" }).on("change", (ev) => {
-    gpgpuUniforms.uTopHeightJitter.value = ev.value;
-    material.uniforms.uTopHeightJitter.value = ev.value;
-});
-
-const speedFolder = pane.addFolder({ title: "2. Hız, Yükseklik & Spawn İvmesi", expanded: false });
-speedFolder.addBinding(simParams, "uRotationSpeed", { min: 0.05, max: 2.5, step: 0.01, label: "Taban Dönüş Hızı" }).on("change", (ev) => {
-    gpgpuUniforms.uRotationSpeed.value = ev.value;
-});
-speedFolder.addBinding(simParams, "uTopSlowdown", { min: 0.0, max: 0.92, step: 0.01, label: "Üst Yavaşlama" }).on("change", (ev) => {
-    gpgpuUniforms.uTopSlowdown.value = ev.value;
-});
-speedFolder.addBinding(simParams, "uRandomSpeedVar", { min: 0.0, max: 1.0, step: 0.01, label: "Rastgele Hız Farkı" }).on("change", (ev) => {
-    gpgpuUniforms.uRandomSpeedVar.value = ev.value;
-});
-speedFolder.addBinding(simParams, "uSpawnBurst", { min: 0.0, max: 3.5, step: 0.05, label: "Spawn Patlama Hızı" }).on("change", (ev) => {
-    gpgpuUniforms.uSpawnBurst.value = ev.value;
-});
-speedFolder.addBinding(simParams, "uUpdraftSpeed", { min: 0.0, max: 4.0, step: 0.05, label: "Yukarı Vakum" }).on("change", (ev) => {
-    gpgpuUniforms.uUpdraftSpeed.value = ev.value;
-});
-
-const groundFolder = pane.addFolder({ title: "3. Alt Boru Zemin Hareketi", expanded: false });
-groundFolder.addBinding(simParams, "uWanderRadius", { min: 0.0, max: 1.8, step: 0.01, label: "Zemin Gezinme Çapı" }).on("change", (ev) => {
-    gpgpuUniforms.uWanderRadius.value = ev.value;
-});
-groundFolder.addBinding(simParams, "uWanderSpeed", { min: 0.0, max: 3.0, step: 0.01, label: "Gezinme Hızı" }).on("change", (ev) => {
-    gpgpuUniforms.uWanderSpeed.value = ev.value;
-});
-groundFolder.addBinding(simParams, "uBendPower", { min: 1.0, max: 5.0, step: 0.05, label: "Boru Esneme Üssü" }).on("change", (ev) => {
-    gpgpuUniforms.uBendPower.value = ev.value;
-});
-groundFolder.addBinding(simParams, "uWhipLag", { min: 0.0, max: 5.0, step: 0.05, label: "Kamçı Gecikmesi" }).on("change", (ev) => {
-    gpgpuUniforms.uWhipLag.value = ev.value;
-});
-groundFolder.addBinding(simParams, "uDebrisFlare", { min: 0.0, max: 2.5, step: 0.05, label: "Zemin Enkaz Eteği" }).on("change", (ev) => {
-    gpgpuUniforms.uDebrisFlare.value = ev.value;
-});
-
-const shapeFolder = pane.addFolder({ title: "4. Huni Boyutu & Görünüm", expanded: false });
-shapeFolder.addBinding(simParams, "uMinRadius", { min: 0.01, max: 1.5, step: 0.01, label: "Alt Boru Darlığı" }).on("change", (ev) => {
-    gpgpuUniforms.uMinRadius.value = ev.value;
-});
-shapeFolder.addBinding(simParams, "uMaxRadius", { min: 2.0, max: 15.0, step: 0.05, label: "Üst Genişlik" }).on("change", (ev) => {
-    gpgpuUniforms.uMaxRadius.value = ev.value;
-});
-shapeFolder.addBinding(simParams, "uMaxHeight", { min: 4.0, max: 15.0, step: 0.1, label: "Yükseklik" }).on("change", (ev) => {
-    gpgpuUniforms.uMaxHeight.value = ev.value;
-    material.uniforms.uMaxHeight.value = ev.value;
-});
-shapeFolder.addBinding(simParams, "noiseStrength", { min: 0.0, max: 1.0, step: 0.01, label: "Türbülans Gücü" }).on("change", (ev) => {
-    gpgpuUniforms.noiseStrength.value = ev.value;
-});
-shapeFolder.addBinding(simParams, "uSize", { min: 1.0, max: 25.0, step: 0.1, label: "Parçacık Boyutu" }).on("change", (ev) => {
-    material.uniforms.uSize.value = ev.value;
-});
-
-shapeFolder.addBinding(interactionState, "mouseControl", { label: "Fareyle Zeminde Sürükle" });
-shapeFolder.addBinding(interactionState, "showGrid", { label: "Zemin Izgarası" }).on("change", (ev) => {
-    groundGrid.visible = ev.value;
-});
-shapeFolder
-    .addBinding(simParams, "uColorMode", {
-        label: "Renk Modu",
-        options: {
-            "Klasik Beyaz": 0,
-            "Atmosferik Fırtına & Toz": 1,
-        },
-    })
-    .on("change", (ev) => {
-        material.uniforms.uColorMode.value = ev.value;
+    const speedFolder = pane.addFolder({ title: "2. Hız, Yükseklik & Spawn İvmesi", expanded: false });
+    speedFolder.addBinding(simParams, "uRotationSpeed", { min: 0.05, max: 2.5, step: 0.01, label: "Taban Dönüş Hızı" }).on("change", (ev) => {
+        gpgpuUniforms.uRotationSpeed.value = ev.value;
+    });
+    speedFolder.addBinding(simParams, "uTopSlowdown", { min: 0.0, max: 0.92, step: 0.01, label: "Üst Yavaşlama" }).on("change", (ev) => {
+        gpgpuUniforms.uTopSlowdown.value = ev.value;
+    });
+    speedFolder.addBinding(simParams, "uRandomSpeedVar", { min: 0.0, max: 1.0, step: 0.01, label: "Rastgele Hız Farkı" }).on("change", (ev) => {
+        gpgpuUniforms.uRandomSpeedVar.value = ev.value;
+    });
+    speedFolder.addBinding(simParams, "uSpawnBurst", { min: 0.0, max: 3.5, step: 0.05, label: "Spawn Patlama Hızı" }).on("change", (ev) => {
+        gpgpuUniforms.uSpawnBurst.value = ev.value;
+    });
+    speedFolder.addBinding(simParams, "uUpdraftSpeed", { min: 0.0, max: 4.0, step: 0.05, label: "Yukarı Vakum" }).on("change", (ev) => {
+        gpgpuUniforms.uUpdraftSpeed.value = ev.value;
     });
 
-const lightningFolder = pane.addFolder({ title: "5. Hortum İçi Şimşek & Aydınlanma", expanded: false });
-lightningFolder.addBinding(lightning.config, "enabled", { label: "Şimşek Aktif" });
-lightningFolder.addBinding(lightning.config, "frequency", {
-    min: 0.15,
-    max: 4.0,
-    step: 0.05,
-    label: "Çakma Sıklığı",
-});
-lightningFolder.addBinding(lightning.config, "innerGlowStrength", {
-    min: 0.0,
-    max: 4.0,
-    step: 0.05,
-    label: "İç Aydınlanma Gücü",
-});
-lightningFolder
-    .addBinding(lightning.config, "innerGlowFalloff", {
-        min: 0.4,
-        max: 8.0,
-        step: 0.1,
-        label: "Işık Yayılım Keskinliği",
-    })
-    .on("change", (ev) => {
-        material.uniforms.uFlashFalloff.value = ev.value;
+    const groundFolder = pane.addFolder({ title: "3. Alt Boru Zemin Hareketi", expanded: false });
+    groundFolder.addBinding(simParams, "uWanderRadius", { min: 0.0, max: 1.8, step: 0.01, label: "Zemin Gezinme Çapı" }).on("change", (ev) => {
+        gpgpuUniforms.uWanderRadius.value = ev.value;
     });
-lightningFolder.addBinding(lightning.config, "boltWidth", {
-    min: 0.015,
-    max: 0.18,
-    step: 0.005,
-    label: "Şimşek Kalınlığı",
-});
-lightningFolder.addBinding(lightning.config, "branchCount", {
-    min: 0,
-    max: 5,
-    step: 1,
-    label: "İç Çatal Sayısı",
-});
-lightningFolder.addBinding(lightning.config, "helicalChance", {
-    min: 0.0,
-    max: 1.0,
-    step: 0.05,
-    label: "Sarmal Ark Oranı",
-});
-lightningFolder
-    .addBinding(lightning.config, "color", {
-        label: "Şimşek Rengi",
-    })
-    .on("change", (ev) => {
-        lightning.setColor(ev.value);
+    groundFolder.addBinding(simParams, "uWanderSpeed", { min: 0.0, max: 3.0, step: 0.01, label: "Gezinme Hızı" }).on("change", (ev) => {
+        gpgpuUniforms.uWanderSpeed.value = ev.value;
     });
-lightningFolder.addButton({ title: "⚡ Şimdi Şimşek Çaktır" }).on("click", () => {
-    lightning.config.enabled = true;
-    lightning.triggerStrike(Math.max(0.45, material.uniforms.uIntroProgress.value));
-    pane.refresh();
-});
+    groundFolder.addBinding(simParams, "uBendPower", { min: 1.0, max: 5.0, step: 0.05, label: "Boru Esneme Üssü" }).on("change", (ev) => {
+        gpgpuUniforms.uBendPower.value = ev.value;
+    });
+    groundFolder.addBinding(simParams, "uWhipLag", { min: 0.0, max: 5.0, step: 0.05, label: "Kamçı Gecikmesi" }).on("change", (ev) => {
+        gpgpuUniforms.uWhipLag.value = ev.value;
+    });
+    groundFolder.addBinding(simParams, "uDebrisFlare", { min: 0.0, max: 2.5, step: 0.05, label: "Zemin Enkaz Eteği" }).on("change", (ev) => {
+        gpgpuUniforms.uDebrisFlare.value = ev.value;
+    });
+
+    const shapeFolder = pane.addFolder({ title: "4. Huni Boyutu & Görünüm", expanded: false });
+    shapeFolder.addBinding(simParams, "uMinRadius", { min: 0.01, max: 1.5, step: 0.01, label: "Alt Boru Darlığı" }).on("change", (ev) => {
+        gpgpuUniforms.uMinRadius.value = ev.value;
+    });
+    shapeFolder.addBinding(simParams, "uMaxRadius", { min: 2.0, max: 15.0, step: 0.05, label: "Üst Genişlik" }).on("change", (ev) => {
+        gpgpuUniforms.uMaxRadius.value = ev.value;
+    });
+    shapeFolder.addBinding(simParams, "uMaxHeight", { min: 4.0, max: 15.0, step: 0.1, label: "Yükseklik" }).on("change", (ev) => {
+        gpgpuUniforms.uMaxHeight.value = ev.value;
+        material.uniforms.uMaxHeight.value = ev.value;
+    });
+    shapeFolder.addBinding(simParams, "noiseStrength", { min: 0.0, max: 1.0, step: 0.01, label: "Türbülans Gücü" }).on("change", (ev) => {
+        gpgpuUniforms.noiseStrength.value = ev.value;
+    });
+    shapeFolder.addBinding(simParams, "uSize", { min: 1.0, max: 25.0, step: 0.1, label: "Parçacık Boyutu" }).on("change", (ev) => {
+        material.uniforms.uSize.value = ev.value;
+    });
+
+    shapeFolder.addBinding(interactionState, "mouseControl", { label: "Fareyle Zeminde Sürükle" });
+    shapeFolder.addBinding(interactionState, "showGrid", { label: "Zemin Izgarası" }).on("change", (ev) => {
+        groundGrid.visible = ev.value;
+    });
+    shapeFolder
+        .addBinding(simParams, "uColorMode", {
+            label: "Renk Modu",
+            options: {
+                "Klasik Beyaz": 0,
+                "Atmosferik Fırtına & Toz": 1,
+            },
+        })
+        .on("change", (ev) => {
+            material.uniforms.uColorMode.value = ev.value;
+        });
+
+    const lightningFolder = pane.addFolder({ title: "5. Hortum İçi Şimşek & Aydınlanma", expanded: false });
+    lightningFolder.addBinding(lightning.config, "enabled", { label: "Şimşek Aktif" });
+    lightningFolder.addBinding(lightning.config, "frequency", {
+        min: 0.15,
+        max: 4.0,
+        step: 0.05,
+        label: "Çakma Sıklığı",
+    });
+    lightningFolder.addBinding(lightning.config, "innerGlowStrength", {
+        min: 0.0,
+        max: 4.0,
+        step: 0.05,
+        label: "İç Aydınlanma Gücü",
+    });
+    lightningFolder
+        .addBinding(lightning.config, "innerGlowFalloff", {
+            min: 0.4,
+            max: 8.0,
+            step: 0.1,
+            label: "Işık Yayılım Keskinliği",
+        })
+        .on("change", (ev) => {
+            material.uniforms.uFlashFalloff.value = ev.value;
+        });
+    lightningFolder.addBinding(lightning.config, "boltWidth", {
+        min: 0.015,
+        max: 0.18,
+        step: 0.005,
+        label: "Şimşek Kalınlığı",
+    });
+    lightningFolder.addBinding(lightning.config, "branchCount", {
+        min: 0,
+        max: 5,
+        step: 1,
+        label: "İç Çatal Sayısı",
+    });
+    lightningFolder.addBinding(lightning.config, "helicalChance", {
+        min: 0.0,
+        max: 1.0,
+        step: 0.05,
+        label: "Sarmal Ark Oranı",
+    });
+    lightningFolder
+        .addBinding(lightning.config, "color", {
+            label: "Şimşek Rengi",
+        })
+        .on("change", (ev) => {
+            lightning.setColor(ev.value);
+        });
+    lightningFolder.addButton({ title: "⚡ Şimdi Şimşek Çaktır" }).on("click", () => {
+        lightning.config.enabled = true;
+        lightning.triggerStrike(Math.max(0.45, material.uniforms.uIntroProgress.value));
+        pane.refresh();
+    });
+}
+
+function syncDebugModeFromHash() {
+    isDebugMode = checkDebugHash();
+    if (isDebugMode) {
+        initDebugUI();
+        pane.hidden = false;
+        const showOverlay = perfConfig.showStatsOverlay ? "block" : "none";
+        statsFps.dom.style.display = showOverlay;
+        statsMs.dom.style.display = showOverlay;
+    } else if (debugInitialized) {
+        pane.hidden = true;
+        statsFps.dom.style.display = "none";
+        statsMs.dom.style.display = "none";
+    }
+}
+
+syncDebugModeFromHash();
+window.addEventListener("hashchange", syncDebugModeFromHash);
 
 //? Fare ile Zemin Düzleminde (Y = 0) Alt Boruyu Yönlendirme
 const raycaster = new THREE.Raycaster();
@@ -702,12 +727,13 @@ window.addEventListener(
 );
 
 //? Sekme Arka Plana Atıldığında Gereksiz GPU Yükünü Durdur
-const clock = new THREE.Clock();
+const clock = new THREE.Clock(false);
 let previousTime = 0;
 
 document.addEventListener("visibilitychange", () => {
     if (!document.hidden) {
         previousTime = clock.getElapsedTime();
+        warmupFramesRemaining = 1;
     }
 });
 
@@ -717,9 +743,17 @@ const tick = () => {
 
     if (document.hidden) return;
 
-    statsFps.begin();
-    statsMs.begin();
-    beginGpuTimer();
+    const measureStats = isDebugMode && warmupFramesRemaining === 0;
+    if (warmupFramesRemaining > 0) {
+        warmupFramesRemaining--;
+    }
+
+    if (measureStats) {
+        statsFps.begin();
+        statsMs.begin();
+        beginGpuTimer();
+    }
+
     renderer.info.reset();
 
     if (!introState.isPlaying) {
@@ -730,7 +764,6 @@ const tick = () => {
     const deltaTime = Math.min(Math.max(elapsedTime - previousTime, 0.0), 0.1);
     previousTime = elapsedTime;
 
-    // Omurga uçlarını CPU'da karede yalnızca 1 kez hesapla
     computeSpineEndpoints(
         elapsedTime - deltaTime,
         prevGroundTarget,
@@ -754,7 +787,6 @@ const tick = () => {
         gpuCompute.getCurrentRenderTarget(positionVariable).texture;
     material.uniforms.uTime.value = elapsedTime;
 
-    // Hortum içi şimşek ve lokalize 3B iç aydınlanma güncellemesi
     material.uniforms.uLightningFlash.value = lightning.update(
         elapsedTime,
         deltaTime,
@@ -765,13 +797,58 @@ const tick = () => {
 
     renderer.render(scene, camera);
 
-    perfTelemetry.drawCallsText = `${renderer.info.render.calls}`;
-
-    endGpuTimer();
-    statsMs.end();
-    statsFps.end();
+    if (measureStats) {
+        perfTelemetry.drawCallsText = `${renderer.info.render.calls}`;
+        endGpuTimer();
+        statsMs.end();
+        statsFps.end();
+    }
 };
-tick();
+
+/**
+ * İlk Ziyaretteki "0 - 414 ms" Soğuk Shader Derleme Sıçramasını Önleyen Paralel GPU Isıtma (Warm-Up)
+ */
+async function warmUpAndStart() {
+    const prevGridVis = groundGrid.visible;
+    const prevCurveVis = cameraCurveLine.visible;
+    const prevBoltVis = lightning.mesh.visible;
+
+    groundGrid.visible = true;
+    cameraCurveLine.visible = true;
+    lightning.mesh.visible = true;
+
+    const gpgpuWarmupScene = new THREE.Scene();
+    const gpgpuWarmupCam = new THREE.OrthographicCamera(-1, 1, 1, -1, 0, 1);
+    const gpgpuWarmupQuad = new THREE.Mesh(
+        new THREE.PlaneGeometry(2, 2),
+        positionVariable.material
+    );
+    gpgpuWarmupScene.add(gpgpuWarmupQuad);
+
+    await Promise.all([
+        renderer.compileAsync(scene, camera),
+        renderer.compileAsync(gpgpuWarmupScene, gpgpuWarmupCam),
+    ]);
+
+    gpgpuWarmupQuad.geometry.dispose();
+
+    groundGrid.visible = prevGridVis;
+    cameraCurveLine.visible = prevCurveVis;
+    lightning.mesh.visible = prevBoltVis;
+
+    gpgpuUniforms.delta.value = 0.0;
+    gpuCompute.compute();
+    material.uniforms.texturePosition.value =
+        gpuCompute.getCurrentRenderTarget(positionVariable).texture;
+    renderer.render(scene, camera);
+
+    clock.start();
+    previousTime = 0;
+    playIntroAnimation();
+    window.requestAnimationFrame(tick);
+}
+
+warmUpAndStart();
 
 //! Ekran Boyutu Değişimi
 window.addEventListener(
