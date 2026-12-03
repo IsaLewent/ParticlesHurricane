@@ -1,7 +1,7 @@
 ## How to Install and Run
 
 # Go Live
-   https://isalevent-particleshurricane.vercel.app/
+   https://isalevent-particleshurricane.vercel.app
 
 1. **Clone the repository**
    ```bash
